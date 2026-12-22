@@ -1,0 +1,35 @@
+{
+	"name": "@mailflare/plugin-app-imap",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"mailflare": {
+		"id": "app-imap",
+		"name": "IMAP and SMTP submission",
+		"description": "Mail apps (Outlook, Thunderbird, phones) read by IMAP and send by SMTP submission. Self-host only.",
+		"kind": "app",
+		"requires": {},
+		"uses": {
+			"app-email": "^1.0.0"
+		},
+		"mailflare": ">=0.6.0",
+		"capabilities": [],
+		"tables": [
+			"imap_expunged",
+			"imap_folder_state",
+			"imap_mailbox_state",
+			"imap_message_cache",
+			"imap_message_flags",
+			"imap_uids"
+		],
+		"sdk": "^1.0.0"
+	},
+	"dependencies": {
+		"@mailflare/plugin-sdk": "*",
+		"imap-handler": "^1.4.0"
+	},
+	"license": "AGPL-3.0-only"
+}

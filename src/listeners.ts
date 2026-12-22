@@ -1,0 +1,89 @@
+import { readImapConfig, readSubmissionConfig } from "./lib/imap/config";
+import { ImapServer } from "./server/imap/server";
+import { readCertificate, watchCertificate } from "./server/runtime/tls-files";
+import { SubmissionServer } from "./server/submission";
+
+/** What the self-hosted server hands to a `server.listener.v1` service. */
+export type ListenerContext = { env: CloudflareEnv };
+
+/** A port set to 0 means "none". */
+const port = (value: number) => (value > 0 ? value : null);
+
+type Listener = { start(): Promise<{ tlsPort: number | null; starttlsPort: number | null }> };
+
+async function listen<T extends Listener>(name: string, ports: { tls: number | null; starttls: number | null }, secured: boolean, create: () => T): Promise<T | null> {
+	if (ports.tls === null && ports.starttls === null) {
+		console.warn(`${name} is on but has no port; it is not started`);
+		return null;
+	}
+	if (!secured) {
+		console.error(`${name} needs SMTP_TLS_KEY and SMTP_TLS_CERT; it is not started`);
+		return null;
+	}
+	try {
+		const server = create();
+		const bound = await server.start();
+		console.log(`${name} listening on port ${[bound.tlsPort, bound.starttlsPort].filter((value) => value !== null).join(", ")}`);
+		return server;
+	} catch (error) {
+		console.error(`${name} failed to start`, error);
+		return null;
+	}
+}
+
+/**
+ * Starts the listeners that are switched on and returns the way to stop them. The core does not announce new mail inside
+ * the process, so open sessions learn of it from the notifier's poll (5 seconds).
+ * Both share the inbound SMTP certificate.
+ */
+export async function startListeners({ env }: ListenerContext): Promise<() => Promise<void>> {
+	const { SMTP_TLS_KEY: keyPath, SMTP_TLS_CERT: certPath } = process.env;
+	const files = keyPath && certPath ? { keyPath, certPath } : null;
+	const certificate = () => (files ? readCertificate(files) : null);
+
+	const imapConfig = readImapConfig(process.env);
+	const imapPorts = { tls: port(imapConfig.port), starttls: port(imapConfig.starttlsPort) };
+	const imap = imapConfig.enabled
+		? await listen("IMAP", imapPorts, !!files || imapConfig.allowPlaintext, () => new ImapServer({
+			env,
+			hostname: imapConfig.hostname ?? "localhost",
+			tlsPort: imapPorts.tls,
+			starttlsPort: imapPorts.starttls,
+			host: imapConfig.host,
+			certificate: certificate(),
+			allowPlaintext: imapConfig.allowPlaintext,
+			maxConnections: imapConfig.maxConnections,
+			maxPerIp: imapConfig.maxPerIp,
+			maxMessageSize: imapConfig.maxMessageSize,
+		}))
+		: null;
+
+	const config = readSubmissionConfig(process.env);
+	const ports = { tls: port(config.tlsPort), starttls: port(config.port) };
+	const submission = config.enabled
+		? await listen("SMTP submission", ports, !!files || config.allowPlaintext, () => new SubmissionServer({
+			env,
+			hostname: config.hostname ?? "localhost",
+			tlsPort: ports.tls,
+			starttlsPort: ports.starttls,
+			host: config.host,
+			certificate: certificate(),
+			allowPlaintext: config.allowPlaintext,
+			maxPerIp: config.maxPerIp,
+			maxPerHour: config.maxPerHour,
+			maxRecipientsPerHour: config.maxRecipientsPerHour,
+			maxSize: config.maxSize,
+		}))
+		: null;
+
+	const stopWatch = files && (imap || submission)
+		? watchCertificate(files, 10 * 60_000, (material) => {
+			imap?.reloadCertificate(material);
+			submission?.reloadCertificate(material);
+		})
+		: () => {};
+	return async () => {
+		stopWatch();
+		await Promise.allSettled([imap?.stop(), submission?.stop()]);
+	};
+}
