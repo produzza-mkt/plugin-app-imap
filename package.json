@@ -8,6 +8,7 @@
 	},
 	"mailflare": {
 		"id": "app-imap",
+		"repository": "produzza-mkt/plugin-app-imap",
 		"name": "IMAP and SMTP submission",
 		"description": "Mail apps (Outlook, Thunderbird, phones) read by IMAP and send by SMTP submission. Self-host only.",
 		"kind": "app",
