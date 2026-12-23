@@ -1,10 +1,35 @@
 import { readImapConfig, readSubmissionConfig } from "./lib/imap/config";
+import { Notifier } from "./server/imap/notifier";
 import { ImapServer } from "./server/imap/server";
 import { readCertificate, watchCertificate } from "./server/runtime/tls-files";
 import { SubmissionServer } from "./server/submission";
+import type { MailTenantResolver, MailTenantScope } from "./shims/mail-scope";
 
 /** What the self-hosted server hands to a `server.listener.v1` service. */
-export type ListenerContext = { env: CloudflareEnv };
+export type ListenerContext = {
+	env: CloudflareEnv;
+	/** Multi-tenancy: the tenant of a login address. The server knows nothing of notifiers, so its scope has none. */
+	tenantFor?: (address: string) => Promise<Omit<MailTenantScope, "notifier"> | null>;
+};
+
+/** Gives each tenant's runtime (one env object each) a notifier of its own, started on its first login and stopped with it. */
+export function withNotifiers(tenantFor: NonNullable<ListenerContext["tenantFor"]>, pollMs?: number): MailTenantResolver {
+	const notifiers = new WeakMap<CloudflareEnv, Notifier>();
+	return async (address) => {
+		const scope = await tenantFor(address);
+		if (!scope) return null;
+		let notifier = notifiers.get(scope.env);
+		if (!notifier) {
+			const created = new Notifier(scope.env, pollMs);
+			notifiers.set(scope.env, created);
+			// Started in the tenant's context, so its poll timer runs as this tenant.
+			scope.run(() => created.start());
+			scope.onClose(() => created.stop());
+			notifier = created;
+		}
+		return { ...scope, notifier };
+	};
+}
 
 /** A port set to 0 means "none". */
 const port = (value: number) => (value > 0 ? value : null);
@@ -36,7 +61,8 @@ async function listen<T extends Listener>(name: string, ports: { tls: number | n
  * the process, so open sessions learn of it from the notifier's poll (5 seconds).
  * Both share the inbound SMTP certificate.
  */
-export async function startListeners({ env }: ListenerContext): Promise<() => Promise<void>> {
+export async function startListeners({ env, tenantFor: route }: ListenerContext): Promise<() => Promise<void>> {
+	const tenantFor = route && withNotifiers(route);
 	const { SMTP_TLS_KEY: keyPath, SMTP_TLS_CERT: certPath } = process.env;
 	const files = keyPath && certPath ? { keyPath, certPath } : null;
 	const certificate = () => (files ? readCertificate(files) : null);
@@ -55,6 +81,7 @@ export async function startListeners({ env }: ListenerContext): Promise<() => Pr
 			maxConnections: imapConfig.maxConnections,
 			maxPerIp: imapConfig.maxPerIp,
 			maxMessageSize: imapConfig.maxMessageSize,
+			tenantFor,
 		}))
 		: null;
 
@@ -73,6 +100,7 @@ export async function startListeners({ env }: ListenerContext): Promise<() => Pr
 			maxPerHour: config.maxPerHour,
 			maxRecipientsPerHour: config.maxRecipientsPerHour,
 			maxSize: config.maxSize,
+			tenantFor,
 		}))
 		: null;
 
