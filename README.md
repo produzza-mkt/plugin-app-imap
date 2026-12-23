@@ -3,7 +3,7 @@
 IMAP e SMTP submission para clientes de e-mail (Thunderbird, Outlook, celular), só no self-host. Portado do nosso fork.
 Leva uma cópia do JMAP do `app-email`: ao atualizar o `app-email`, conferir a cópia.
 
-Estado: em teste sobre o Mailflare 0.6.5; não está em produção. Plano: `produzza-mkt/dev`,
+Estado: em uso sobre o Mailflare 0.6.5 (2026-12-23). Plano: `produzza-mkt/dev`,
 `planos/2026-12-22-mailflare-base-plugins.md`.
 
 ## Usar
