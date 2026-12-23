@@ -6,6 +6,7 @@ import { MIME_LIMITS } from "@/lib/email/mime-preflight";
 import { MimeLimitError, parseRawMime } from "@/lib/email/parse";
 import { sendEmail } from "@/lib/email/send";
 import { deliveryFailureOf } from "../../shims/core-helpers";
+import { adoptSubmission, submissionOptions } from "../outbound-retry";
 import { getMailboxAccessLevel } from "@/lib/mailboxes/access";
 import { createAuditLog } from "@/lib/mailboxes/audit";
 import { listJmapMailboxes, listSendableAddresses } from "../../jmap/access";
@@ -279,6 +280,7 @@ export async function submitMessage(env: CloudflareEnv, identity: ImapIdentity, 
 	if (!limiter.take(identity.userId, envelope.size)) throw refuse(450, "Sending limit reached, try again later");
 
 	let result: { messageId: string };
+	const token = crypto.randomUUID();
 	try {
 		result = await sendEmail(env, {
 			userId: identity.userId,
@@ -294,13 +296,23 @@ export async function submitMessage(env: CloudflareEnv, identity: ImapIdentity, 
 			mailboxId,
 			attachments: parsed.attachments.map((attachment) => ({ ...attachment, filename: flatten(attachment.filename) || "attachment", type: mediaTypeOf(attachment.type), contentId: contentIdOf(attachment.contentId) })),
 			publicOrigin: env.APP_URL,
+			pluginOptions: submissionOptions(token),
 		});
 	} catch (error) {
 		const delivery = deliveryFailureOf(error);
-		if (!delivery?.providerAccepted) throw sendFailure(error, delivery);
-		// The provider has the message: an error now would make the client send it a second time.
-		console.error("SMTP submission: the message was sent but recording it failed", error);
-		result = { messageId: delivery.messageId };
+		if (delivery?.providerAccepted) {
+			// The provider has the message: an error now would make the client send it a second time.
+			console.error("SMTP submission: the message was sent but recording it failed", error);
+			result = { messageId: delivery.messageId };
+		} else {
+			// Refused only for now: Mailflare keeps it and tries again, so the client must not (250).
+			const adopted = await adoptSubmission(env, identity.userId, token).catch((cause) => {
+				console.error("SMTP submission: the message could not be kept for a retry", cause);
+				return null;
+			});
+			if (!adopted) throw sendFailure(error, delivery);
+			result = { messageId: adopted };
+		}
 	}
 
 	rememberSubmission(identity.userId, flatten(parsed.messageId), result.messageId, mailboxId);

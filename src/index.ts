@@ -24,6 +24,12 @@ export default definePlugin({
 		},
 		"app.jobs": [
 			{
+				id: "outbound-retry",
+				name: "Outbound retry",
+				schedule: "frequent",
+				run: async ({ env, now }) => (await import("./lib/outbound-retry")).sweepOutbound(env as CloudflareEnv, now),
+			},
+			{
 				id: "imap-prune",
 				name: "IMAP cleanup",
 				schedule: "daily",

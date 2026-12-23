@@ -290,7 +290,7 @@ test("the SIZE limit follows the outgoing attachment limit plus MIME overhead, n
 	assert.equal(m.submissionSizeLimit(500), 36 * 1024 * 1024);
 });
 
-test("a refusal of the message is a final 554; a busy provider, bad credentials or an unknown error is a temporary 451", async (t) => {
+test("a refusal of the message is a final 554; bad credentials or an unconfirmed outcome is a temporary 451; a refusal for now is kept and accepted", async (t) => {
 	const w = await sendWorld(t);
 	t.mock.method(console, "error", () => undefined);
 	let n = 0;
@@ -306,7 +306,6 @@ test("a refusal of the message is a final 554; a busy provider, bad credentials 
 	await answers(coded("E_RECIPIENT_SUPPRESSED"), 554);
 	await answers(coded("E_RATE_LIMIT_EXCEEDED"), 451);
 	await answers("SMTP RCPT failed: 550 secret-detail", 554);
-	await answers("SMTP RCPT failed: 450 secret-detail", 451);
 	await answers("SMTP authentication failed: 535 secret-detail", 451);
 	await answers("AWS request failed (400): secret-detail", 554);
 	await answers("AWS request failed (401): secret-detail", 451);
@@ -314,7 +313,12 @@ test("a refusal of the message is a final 554; a busy provider, bad credentials 
 	await answers("AWS request failed (503): secret-detail", 451);
 	await answers(new TypeError("fetch failed"), 451);
 	await answers("secret-detail", 451);
-	assert.equal(w.sent.length, 11, "every case reached the provider");
+	assert.equal(w.sent.length, 10, "every case reached the provider");
+	assert.equal(w.sqlite.prepare("SELECT count(*) n FROM outbound_jobs WHERE status = 'queued'").get().n, 0, "a message answered with an error is never sent later");
+	w.fail = "SMTP RCPT failed: 450 secret-detail";
+	const kept = await w.submit(mail({ messageId: "<kept@x>" }));
+	assert.equal(w.sqlite.prepare("SELECT status FROM messages WHERE id = ?").get(kept.messageId).status, "queued");
+	assert.equal(m.findSubmission("u1", "<kept@x>")?.messageId, kept.messageId);
 });
 
 test("sending errors map to permanent or temporary answers, and provider details stay out of the reply", { todo: "needs the fork's outbound delivery (permanent or unconfirmed failures), not in the base" }, async (t) => {
