@@ -2,6 +2,7 @@ import { allowAppPasswordGuess } from "@/lib/auth/app-passwords";
 import type { DatabaseDialect } from "@/db/dialect";
 import { isExternalDatabase } from "@/db/external";
 import { isUniqueConstraintError } from "@/lib/database-errors";
+import { createOutboundFailure } from "@/lib/email/outbound-failure";
 
 /*
  * Helpers our old fork had added to core files. They live here so the core stays as published.
@@ -26,10 +27,24 @@ export function allowAppPasswordGuessFrom(env: CloudflareEnv, ip: string | null,
 	return allowAppPasswordGuess(env, request, password, kind);
 }
 
-/** How far a failed send got. The core's `sendEmail` does not say, so the answer is always "unknown" here. */
+/** How far a failed send got. `final`: the provider refused the message itself, so sending it again cannot work. */
 export type DeliveryFailure = { providerAccepted: true; messageId: string } | { providerAccepted: false; final: boolean };
-export function deliveryFailureOf(_error: unknown): DeliveryFailure | null {
-	return null;
+
+/** Codes of the Cloudflare send binding for refusals of the message itself; the core only knows its HTTP statuses. */
+const CLOUDFLARE_FINAL_CODES = new Set(["E_SENDER_NOT_VERIFIED", "E_SENDER_DOMAIN_NOT_AVAILABLE", "E_RECIPIENT_NOT_ALLOWED", "E_RECIPIENT_SUPPRESSED", "E_VALIDATION_ERROR", "E_FIELD_MISSING", "E_TOO_MANY_RECIPIENTS", "E_CONTENT_TOO_LARGE", "E_HEADER_NOT_ALLOWED"]);
+
+/**
+ * Reads the provider's answer out of the error `sendEmail` throws, with the core's own classifier. Null when the error
+ * does not say: it may come from before the provider, or the provider may have taken the message.
+ */
+export function deliveryFailureOf(error: unknown): DeliveryFailure | null {
+	const { code } = (error ?? {}) as { code?: unknown };
+	if (typeof code === "string" && /^E_[A-Z_]+$/.test(code)) return { providerAccepted: false, final: CLOUDFLARE_FINAL_CODES.has(code) };
+	const failure = createOutboundFailure(error, true);
+	if (failure.kind !== "rejected" && failure.kind !== "temporary") return null;
+	// Bad provider credentials are the operator's to fix; the message is fine and can go later.
+	const credentials = failure.reference === "HTTP 401" || failure.reference === "HTTP 403" || /^SMTP authentication failed\b/.test(failure.detail) || code === "EAUTH";
+	return { providerAccepted: false, final: failure.kind === "rejected" && !credentials };
 }
 
 /** Copy of the private helper in src/lib/database-errors.ts. */

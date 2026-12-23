@@ -290,6 +290,33 @@ test("the SIZE limit follows the outgoing attachment limit plus MIME overhead, n
 	assert.equal(m.submissionSizeLimit(500), 36 * 1024 * 1024);
 });
 
+test("a refusal of the message is a final 554; a busy provider, bad credentials or an unknown error is a temporary 451", async (t) => {
+	const w = await sendWorld(t);
+	t.mock.method(console, "error", () => undefined);
+	let n = 0;
+	const answers = async (fail, code) => {
+		w.fail = fail;
+		await assert.rejects(w.submit(mail({ messageId: `<f${(n += 1)}@x>` })), (error) => {
+			assert.equal(error.responseCode, code, String(fail));
+			assert.doesNotMatch(error.message, /secret/, "provider details stay out of the reply");
+			return true;
+		});
+	};
+	const coded = (code) => Object.assign(new Error("secret-detail"), { code });
+	await answers(coded("E_RECIPIENT_SUPPRESSED"), 554);
+	await answers(coded("E_RATE_LIMIT_EXCEEDED"), 451);
+	await answers("SMTP RCPT failed: 550 secret-detail", 554);
+	await answers("SMTP RCPT failed: 450 secret-detail", 451);
+	await answers("SMTP authentication failed: 535 secret-detail", 451);
+	await answers("AWS request failed (400): secret-detail", 554);
+	await answers("AWS request failed (401): secret-detail", 451);
+	await answers("AWS request failed (403): secret-detail", 451);
+	await answers("AWS request failed (503): secret-detail", 451);
+	await answers(new TypeError("fetch failed"), 451);
+	await answers("secret-detail", 451);
+	assert.equal(w.sent.length, 11, "every case reached the provider");
+});
+
 test("sending errors map to permanent or temporary answers, and provider details stay out of the reply", { todo: "needs the fork's outbound delivery (permanent or unconfirmed failures), not in the base" }, async (t) => {
 	const w = await sendWorld(t);
 	// Fork (docs/outbound-delivery.md): an unknown error from the provider may hide a delivered message. Mailflare
