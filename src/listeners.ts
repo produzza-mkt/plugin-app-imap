@@ -1,6 +1,7 @@
 import { readImapConfig, readSubmissionConfig } from "./lib/imap/config";
 import { Notifier } from "./server/imap/notifier";
 import { ImapServer } from "./server/imap/server";
+import { HostCertificates } from "./server/runtime/host-certificates";
 import { readCertificate, watchCertificate } from "./server/runtime/tls-files";
 import { SubmissionServer } from "./server/submission";
 import type { MailTenantResolver, MailTenantScope } from "./shims/mail-scope";
@@ -59,12 +60,14 @@ async function listen<T extends Listener>(name: string, ports: { tls: number | n
 /**
  * Starts the listeners that are switched on and returns the way to stop them. The core does not announce new mail inside
  * the process, so open sessions learn of it from the notifier's poll (5 seconds).
- * Both share the inbound SMTP certificate.
+ * Both share the inbound SMTP certificate, and `SMTP_TLS_HOSTS_DIR` adds one per host name (see host-certificates.ts).
  */
 export async function startListeners({ env, tenantFor: route }: ListenerContext): Promise<() => Promise<void>> {
 	const tenantFor = route && withNotifiers(route);
 	const { SMTP_TLS_KEY: keyPath, SMTP_TLS_CERT: certPath } = process.env;
 	const files = keyPath && certPath ? { keyPath, certPath } : null;
+	const hostsDirectory = process.env.SMTP_TLS_HOSTS_DIR?.trim();
+	const hosts = files && hostsDirectory ? new HostCertificates(hostsDirectory) : null;
 	const certificate = () => (files ? readCertificate(files) : null);
 
 	const imapConfig = readImapConfig(process.env);
@@ -77,6 +80,7 @@ export async function startListeners({ env, tenantFor: route }: ListenerContext)
 			starttlsPort: imapPorts.starttls,
 			host: imapConfig.host,
 			certificate: certificate(),
+			sni: hosts?.sni,
 			allowPlaintext: imapConfig.allowPlaintext,
 			maxConnections: imapConfig.maxConnections,
 			maxPerIp: imapConfig.maxPerIp,
@@ -95,6 +99,7 @@ export async function startListeners({ env, tenantFor: route }: ListenerContext)
 			starttlsPort: ports.starttls,
 			host: config.host,
 			certificate: certificate(),
+			sni: hosts?.sni,
 			allowPlaintext: config.allowPlaintext,
 			maxPerIp: config.maxPerIp,
 			maxPerHour: config.maxPerHour,
@@ -110,8 +115,10 @@ export async function startListeners({ env, tenantFor: route }: ListenerContext)
 			submission?.reloadCertificate(material);
 		})
 		: () => {};
+	const stopHosts = hosts && (imap || submission) ? hosts.watch(10 * 60_000) : () => {};
 	return async () => {
 		stopWatch();
+		stopHosts();
 		await Promise.allSettled([imap?.stop(), submission?.stop()]);
 	};
 }

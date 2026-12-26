@@ -18,6 +18,7 @@ import { closeExpunge, runCopy, runExpunge, runMove } from "./commands/transfer"
 import { runSearch } from "./commands/search";
 import { AUTH_LIMITS, Framer, MAX_PENDING_LINES, PRE_AUTH_LIMITS, tagOf } from "./framing";
 import type { Notifier } from "./notifier";
+import type { SniCallback } from "../runtime/host-certificates";
 import type { MailTenantResolver, MailTenantScope } from "../../shims/mail-scope";
 
 /**
@@ -35,6 +36,8 @@ export type ConnectionContext = {
 	admitUser: (userId: string) => boolean;
 	releaseUser: (userId: string) => void;
 	secureContext: () => SecureContext | null;
+	/** Picks the STARTTLS certificate by the name the client asks for. */
+	sni?: SniCallback;
 	/** Pause after a failed login, so guessing is slow even before the shared limit is spent. */
 	failureDelayMs: number;
 	commandsPerSecond: number;
@@ -768,7 +771,7 @@ export class ImapConnection {
 		plain.removeAllListeners("error");
 		plain.removeAllListeners("close");
 		plain.removeAllListeners("end");
-		const secure = new TLSSocket(plain, { isServer: true, secureContext } as ConstructorParameters<typeof TLSSocket>[1]);
+		const secure = new TLSSocket(plain, { isServer: true, secureContext, ...(this.context.sni && { SNICallback: this.context.sni }) } as ConstructorParameters<typeof TLSSocket>[1]);
 		plain.on("error", () => this.destroy());
 		plain.on("close", () => this.destroy());
 		secure.setTimeout(10_000, () => secure.destroy());
