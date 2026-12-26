@@ -4,6 +4,7 @@ import { Admission, admissionLimits, type AdmissionTicket } from "../../lib/imap
 import { APPEND_MEMORY_FACTOR, DEFAULT_IMAP_MAX_PER_IP, DEFAULT_MAX_MESSAGE_SIZE, MAX_APPEND_BUDGET, isLoopbackHost } from "../../lib/imap/config";
 import { Gate } from "../../lib/imap/gate";
 import { memoryBudget } from "../../lib/imap/memory";
+import type { SniCallback } from "../runtime/host-certificates";
 import type { CertificateMaterial } from "../runtime/tls-files";
 import { ImapConnection, type ConnectionContext } from "./connection";
 import { Notifier, type RealtimeSource } from "./notifier";
@@ -26,6 +27,8 @@ export type ImapServerOptions = {
 	/** Address to bind; by default every interface, IPv6 and IPv4 (IPv4 only where the system has no IPv6). */
 	host?: string;
 	certificate: CertificateMaterial | null;
+	/** Picks the certificate by the name the client asks for; without one every client gets `certificate`. */
+	sni?: SniCallback;
 	allowPlaintext?: boolean;
 	maxConnections?: number;
 	maxPerIp?: number;
@@ -135,6 +138,7 @@ export class ImapServer {
 				else this.byUser.set(userId, count);
 			},
 			secureContext: () => this.secureContext,
+			sni: this.options.sni,
 			failureDelayMs: this.options.failureDelayMs ?? 1000,
 			commandsPerSecond: this.options.commandsPerSecond ?? 100,
 			fetchByteBudget: this.options.maxFetchBytes ?? DEFAULT_MAX_FETCH_BYTES,
@@ -203,7 +207,7 @@ export class ImapServer {
 		if (tlsPort !== null) {
 			const certificate = this.options.certificate;
 			if (!certificate) throw new Error("IMAP needs a TLS certificate (SMTP_TLS_KEY and SMTP_TLS_CERT)");
-			const server = createTlsServer({ key: certificate.key, cert: certificate.cert, minVersion: "TLSv1.2", handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS });
+			const server = createTlsServer({ key: certificate.key, cert: certificate.cert, minVersion: "TLSv1.2", handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS, ...(this.options.sni && { SNICallback: this.options.sni }) });
 			this.tlsServer = server;
 			const refused = new WeakSet<Socket>();
 			server.on("connection", (raw: Socket) => {

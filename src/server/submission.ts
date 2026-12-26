@@ -10,6 +10,7 @@ import { getOutboundAttachmentMaxMb } from "@/lib/email/attachment-policy";
 import { authenticateSubmission, revalidateIdentity, type ImapIdentity, type LoginFailure } from "../lib/imap/auth";
 import { DEFAULT_SUBMISSION_MAX_PER_IP, DEFAULT_SUBMISSION_PER_HOUR, isLoopbackHost } from "../lib/imap/config";
 import { SubmissionLimiter, SubmissionError, authorizeMailFrom, normalizeAddress, submissionSizeLimit, submitMessage, MAX_RECIPIENTS } from "../lib/imap/submission";
+import type { SniCallback } from "./runtime/host-certificates";
 import type { CertificateMaterial } from "./runtime/tls-files";
 import type { MailTenantResolver, MailTenantScope } from "../shims/mail-scope";
 
@@ -30,6 +31,8 @@ export type SubmissionServerOptions = {
 	starttlsPort: number | null;
 	host?: string;
 	certificate: CertificateMaterial | null;
+	/** Picks the certificate by the name the client asks for; without one every client gets `certificate`. */
+	sni?: SniCallback;
 	allowPlaintext?: boolean;
 	maxConnections?: number;
 	maxPerIp?: number;
@@ -168,7 +171,7 @@ export class SubmissionServer {
 		if (options.allowPlaintext && !isLoopbackHost(options.host)) console.warn("SUBMISSION_ALLOW_PLAINTEXT is ignored: the listener is not bound to a loopback address");
 		this.allowPlaintext = !!options.allowPlaintext && isLoopbackHost(options.host);
 		// smtp-server's own certificate has a published key and accepts TLS 1.0: both are replaced, never defaulted.
-		const tls = options.certificate ? { key: options.certificate.key, cert: options.certificate.cert, minVersion: "TLSv1.2" as const } : {};
+		const tls = options.certificate ? { key: options.certificate.key, cert: options.certificate.cert, minVersion: "TLSv1.2" as const, ...(options.sni && { SNICallback: options.sni }) } : {};
 		const shared = {
 			name: options.hostname,
 			// The client's address is used as it is: no PTR lookup (a DNS query per connection, before a byte is read).
@@ -536,7 +539,7 @@ export class SubmissionServer {
 		let boundStarttls: number | null = null;
 		if (tlsPort !== null) {
 			if (!certificate) throw new Error("SMTP submission needs a TLS certificate (SMTP_TLS_KEY and SMTP_TLS_CERT)");
-			const server = createTlsServer({ key: certificate.key, cert: certificate.cert, minVersion: "TLSv1.2", handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS });
+			const server = createTlsServer({ key: certificate.key, cert: certificate.cert, minVersion: "TLSv1.2", handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS, ...(this.options.sni && { SNICallback: this.options.sni }) });
 			this.tlsServer = server;
 			const refused = new WeakSet<Socket>();
 			server.on("connection", (raw: Socket) => {

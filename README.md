@@ -13,6 +13,13 @@ Mailflare:
     npm run db:bundle
     node --test packages/plugin-app-imap/tests/*.test.mjs
 
+## Um certificado por cliente
+Com `SMTP_TLS_HOSTS_DIR` apontando para uma pasta, cada subpasta com nome de host (`mail.cliente.com/`) com
+`fullchain.pem` e `privkey.pem` atende quem se conecta por aquele nome, em IMAP e no envio, com TLS direto ou STARTTLS.
+Nome sem pasta, ou programa que não informa o nome, recebe o certificado de `SMTP_TLS_KEY`/`SMTP_TLS_CERT`, que segue
+obrigatório. A pasta é relida a cada 10 minutos: cliente novo e renovação entram sem reiniciar, e um par com problema
+não afeta os outros. O login continua escolhendo o cliente pelo domínio do endereço, não pelo nome do servidor.
+
 ## Reenvio automático
 Rotina a cada minuto (`src/lib/outbound-retry.ts`). Vale para o e-mail que quem enviou já dá como aceito: agendado, em
 espera do desfazer, ou recebido por SMTP com 250.
