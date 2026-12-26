@@ -38,12 +38,15 @@ await build({
 const m = await import(pathToFileURL(join(directory, "entry.mjs")).href);
 
 let made = 0;
+/** Every certificate made here, so clients can validate the server without a real authority. */
+const trusted = [];
 /** A throwaway pair for `host`; returns its paths, content and fingerprint. */
 function pair(host) {
 	const base = join(directory, `pair-${++made}`);
 	const [keyPath, certPath] = [`${base}.key`, `${base}.crt`];
 	execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", keyPath, "-out", certPath, "-days", "2", "-subj", `/CN=${host}`, "-addext", `subjectAltName=DNS:${host}`], { stdio: "ignore" });
 	const cert = readFileSync(certPath);
+	trusted.push(cert);
 	return { keyPath, certPath, key: readFileSync(keyPath), cert, print: new X509Certificate(cert).fingerprint256 };
 }
 let clock = Date.now() / 1000;
@@ -70,7 +73,7 @@ const line = (socket, done) => new Promise((resolve, reject) => {
 
 /** The fingerprint the server presents, by the way in; `servername` "" sends no SNI. */
 async function presented(way, port, servername) {
-	const options = { host: "127.0.0.1", port, servername, rejectUnauthorized: false };
+	const options = { host: "127.0.0.1", port, servername, ca: trusted, checkServerIdentity: () => undefined };
 	if (way.starttls) {
 		const plain = netConnect({ host: "127.0.0.1", port });
 		await line(plain, /\r\n$/);
