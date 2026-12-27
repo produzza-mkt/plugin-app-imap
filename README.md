@@ -7,7 +7,7 @@ Estado: em uso sobre o Mailflare 0.6.5 (2026-12-23). Plano: `produzza-mkt/dev`,
 `planos/2026-12-22-mailflare-base-plugins.md`.
 
 ## Usar
-Clonar em `packages/plugin-app-imap` do `produzza-mkt/mailflare` (branch `feature/base-plugins-0.6.5`) e, na raiz do
+Clonar em `packages/plugin-app-imap` do `produzza-mkt/mailflare` (branch `main`) e, na raiz do
 Mailflare:
 
     npm run db:bundle
