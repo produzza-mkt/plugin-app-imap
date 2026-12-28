@@ -3,7 +3,9 @@ import { getDb } from "@/db";
 import { imapFolderState, imapMailboxState } from "../../schema";
 import { isRetryableConflictError } from "../../shims/core-helpers";
 import { SYSTEM_ROLES } from "../../jmap/ids";
-import { folderKeyCondition, folderKeyOf } from "./folders";
+import { PROMOTIONS_KEY, folderKeyCondition, folderKeyOf } from "./folders";
+import { no } from "./errors";
+import { hasPromotionsFolder, wantsPromotionsFolder } from "./promotions";
 import { TenantMap } from "../../shims/tenancy";
 
 /**
@@ -53,6 +55,12 @@ export const BUMP_CHUNK = 500;
 const MAX_ATTEMPTS = 4;
 /** `jmap_seq` of a mailbox whose first reconcile has not finished: always below the change floor, so it is redone. */
 const UNFINISHED = -1;
+/**
+ * `jmap_seq` of a mailbox that is getting or losing its Promotions folder. The change log says nothing about a changed setting,
+ * so a full reconcile moves the messages; below the floor like UNFINISHED, so an interrupted one is redone. Unlike it, clients
+ * already hold UIDs here, so the reconcile announces flags again: changes the log still held are skipped with it.
+ */
+const REFILING = -2;
 
 class FolderInconsistent extends Error {
 	constructor(readonly mailboxId: string, readonly folderKey: string) {
@@ -260,20 +268,20 @@ const advanceTo = (env: SyncEnv, mailboxId: string, lastSeq: number) =>
  * now lives in another mailbox is expunged, one in a new folder is expunged and
  * gets a new UID there, one in the same folder gets a new mod-sequence.
  */
-async function applyChanges(env: SyncEnv, mailboxId: string, fromSeq: number, messageIds: string[], lastSeq: number): Promise<void> {
+async function applyChanges(env: SyncEnv, mailboxId: string, fromSeq: number, messageIds: string[], lastSeq: number, separate: boolean): Promise<void> {
 	const state = (await readState(env, mailboxId))!;
-	const current = new Map<string, { mailboxId: string | null; folderId: string | null; status: string; mark: string | null }>();
+	const current = new Map<string, { mailboxId: string | null; folderId: string | null; status: string; category: string | null; mark: string | null }>();
 	const existing = new Map<string, UidRow[]>();
 	for (const chunk of chunks(messageIds, ID_CHUNK)) {
 		const marks = placeholders(chunk.length);
-		for (const row of await rows<{ id: string; mailbox_id: string | null; folder_id: string | null; status: string; private_draft: unknown; user_id: string | null }>(env, `SELECT id, mailbox_id, folder_id, status, private_draft, user_id FROM messages WHERE mailbox_id = ? AND id IN (${marks})`, mailboxId, ...chunk)) {
-			current.set(row.id, { mailboxId: row.mailbox_id, folderId: row.folder_id, status: row.status, mark: markOf(row) });
+		for (const row of await rows<{ id: string; mailbox_id: string | null; folder_id: string | null; status: string; category: string | null; private_draft: unknown; user_id: string | null }>(env, `SELECT id, mailbox_id, folder_id, status, category, private_draft, user_id FROM messages WHERE mailbox_id = ? AND id IN (${marks})`, mailboxId, ...chunk)) {
+			current.set(row.id, { mailboxId: row.mailbox_id, folderId: row.folder_id, status: row.status, category: row.category, mark: markOf(row) });
 		}
 		for (const row of await rows<UidRow>(env, `SELECT folder_key, uid, message_id, content_hash, private_user_id FROM imap_uids WHERE mailbox_id = ? AND message_id IN (${marks})`, mailboxId, ...chunk)) {
 			existing.set(row.message_id, [...(existing.get(row.message_id) ?? []), row]);
 		}
 	}
-	const target = new Map(messageIds.map((id) => [id, current.has(id) ? folderKeyOf(current.get(id)!) : null]));
+	const target = new Map(messageIds.map((id) => [id, current.has(id) ? folderKeyOf(current.get(id)!, separate) : null]));
 	const hashes = await draftHashes(env, messageIds.filter((id) => target.get(id) === "drafts"));
 
 	type Plan = { expunge: Array<{ key: string; uid: number }>; bump?: { key: string; uid: number; hash: string | null }; assign?: { key: string; hash: string | null; mark: string | null }; dropCache: boolean };
@@ -359,8 +367,8 @@ async function applyChanges(env: SyncEnv, mailboxId: string, fromSeq: number, me
  * a matching message (and drafts whose content changed while nobody was looking),
  * assigns UIDs to messages without one.
  */
-async function reconcileFolder(env: SyncEnv, mailboxId: string, folderKey: string, marker: number): Promise<void> {
-	const condition = folderKeyCondition(mailboxId, folderKey);
+async function reconcileFolder(env: SyncEnv, mailboxId: string, folderKey: string, marker: number, separate: boolean): Promise<void> {
+	const condition = folderKeyCondition(mailboxId, folderKey, separate);
 	if (!condition) return;
 	const db = getDb(env);
 	for (;;) {
@@ -419,8 +427,9 @@ async function reconcile(env: SyncEnv, mailboxId: string, state: State | null): 
 	if (!state) await db.insert(imapMailboxState).values({ mailboxId, jmapSeq: UNFINISHED, modseq: 1 }).onConflictDoNothing();
 	const fresh = (await readState(env, mailboxId))!;
 	const userFolders = await rows<{ id: string }>(env, "SELECT id FROM folders WHERE mailbox_id = ?", mailboxId);
-	const keys = [...SYSTEM_ROLES, ...userFolders.map((folder) => `f:${folder.id}`)];
-	// Folders deleted while nobody was looking: their state goes, their messages are in other folders now.
+	const separate = await wantsPromotionsFolder(env, mailboxId);
+	const keys = [...SYSTEM_ROLES, ...(separate ? [PROMOTIONS_KEY] : []), ...userFolders.map((folder) => `f:${folder.id}`)];
+	// Folders deleted while nobody was looking (and Promotions, once it is turned off): their state goes, their messages are in other folders now.
 	const known = await rows<{ folder_key: string }>(env, "SELECT folder_key FROM imap_folder_state WHERE mailbox_id = ?", mailboxId);
 	for (const { folder_key: gone } of known.filter((folder) => !keys.includes(folder.folder_key))) {
 		await lockedBatch(env, mailboxId, fresh.jmapSeq, { modseq: 0 }, [
@@ -448,7 +457,7 @@ async function reconcile(env: SyncEnv, mailboxId: string, state: State | null): 
 	}
 	for (const key of keys) {
 		await ensureFolder(env, mailboxId, key, fresh.modseq);
-		await reconcileFolder(env, mailboxId, key, fresh.jmapSeq);
+		await reconcileFolder(env, mailboxId, key, fresh.jmapSeq, separate);
 	}
 	await lockedBatch(env, mailboxId, fresh.jmapSeq, { modseq: 0 }, [advanceTo(env, mailboxId, position)]);
 }
@@ -458,6 +467,11 @@ async function reconcile(env: SyncEnv, mailboxId: string, state: State | null): 
 async function syncOnce(env: SyncEnv, mailboxId: string): Promise<void> {
 	const state = await readState(env, mailboxId);
 	if (!state || state.jmapSeq < (await readFloor(env))) return reconcile(env, mailboxId, state);
+	const separate = await hasPromotionsFolder(env, mailboxId);
+	if (separate !== (await wantsPromotionsFolder(env, mailboxId))) {
+		await lockedBatch(env, mailboxId, state.jmapSeq, { modseq: 0 }, [statement(env, "UPDATE imap_mailbox_state SET jmap_seq = ? WHERE mailbox_id = ?", REFILING, mailboxId)]);
+		return reconcile(env, mailboxId, await readState(env, mailboxId));
+	}
 	let seq = state.jmapSeq;
 	for (;;) {
 		const changes = await rows<{ seq: number; object_type: string; object_id: string }>(env, "SELECT seq, object_type, object_id FROM jmap_changes WHERE mailbox_id = ? AND seq > ? ORDER BY seq LIMIT ?", mailboxId, seq, SYNC_STEP);
@@ -466,7 +480,7 @@ async function syncOnce(env: SyncEnv, mailboxId: string): Promise<void> {
 		if (!changes.length) return;
 		const lastSeq = num(changes[changes.length - 1].seq);
 		const messageIds = [...new Set(changes.filter((change) => change.object_type === "email").map((change) => change.object_id))];
-		await applyChanges(env, mailboxId, seq, messageIds, lastSeq);
+		await applyChanges(env, mailboxId, seq, messageIds, lastSeq, separate);
 		seq = lastSeq;
 		if (changes.length < SYNC_STEP) return;
 	}
@@ -485,10 +499,14 @@ export async function syncMailboxUnserialized(env: SyncEnv, mailboxId: string): 
 	}
 }
 
-/** Makes sure a folder has its state row (UIDVALIDITY, `uid_next`), for a folder nothing has been assigned a UID in yet. Needs a synced mailbox. */
+/**
+ * Makes sure a folder has its state row (UIDVALIDITY, `uid_next`), for a folder nothing has been assigned a UID in yet. Needs a synced mailbox.
+ * The Promotions row says how the UIDs were built, so only a reconcile writes it; without it the folder does not exist.
+ */
 export async function ensureFolderState(env: SyncEnv, mailboxId: string, folderKey: string): Promise<void> {
 	const state = await readState(env, mailboxId);
 	if (!state) throw new Error(`The IMAP state of mailbox ${mailboxId} has not been created`);
+	if (folderKey === PROMOTIONS_KEY && !(await hasPromotionsFolder(env, mailboxId))) throw no("Mailbox does not exist", "NONEXISTENT");
 	await ensureFolder(env, mailboxId, folderKey, state.modseq);
 }
 

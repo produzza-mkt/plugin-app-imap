@@ -5,6 +5,7 @@ import { imapMessageFlags, imapUids } from "../../schema";
 import { DRAFT_FILTER_PARAMS, draftsVisibleTo } from "@/lib/email/draft-access";
 import { uidVisibleTo } from "./visibility";
 import { folderKeyOf } from "./folders";
+import { hasPromotionsFolder } from "./promotions";
 import { ensureFolderState, syncMailbox } from "./sync";
 
 /**
@@ -65,15 +66,15 @@ export class FolderView {
 		return Math.max(this.highestModseq, 1);
 	}
 
-	private async readState(): Promise<FolderStateRow> {
+	private async readState(): Promise<FolderStateRow | null> {
 		const [row] = (await this.env.DB.prepare("SELECT uidvalidity, uid_next, highest_modseq FROM imap_folder_state WHERE id = ?").bind(`${this.mailboxId}:${this.folderKey}`).all<FolderStateRow>()).results;
-		if (!row) throw new Error(`No IMAP state for folder ${this.mailboxId}:${this.folderKey}`);
-		return row;
+		return row ?? null;
 	}
 
 	/** The state is read before the UID list: a change committed in between is picked up by the next refresh. */
 	private async load(): Promise<void> {
 		const state = await this.readState();
+		if (!state) throw new Error(`No IMAP state for folder ${this.mailboxId}:${this.folderKey}`);
 		const rows = await getDb(this.env)
 			.select({ uid: imapUids.uid, messageId: imapUids.messageId, modseq: imapUids.modseq })
 			.from(imapUids)
@@ -103,7 +104,8 @@ export class FolderView {
 		await syncMailbox(this.env, this.mailboxId);
 		const state = await this.readState();
 		const none: ViewUpdate = { expunged: [], exists: null, flagged: [], vanished: [], highestModseq: null, uidvalidityChanged: false };
-		if (Number(state.uidvalidity) !== this.uidvalidity) return { ...none, uidvalidityChanged: true };
+		// No state: the folder is gone (Promotions, when the mailbox stops keeping them apart).
+		if (!state || Number(state.uidvalidity) !== this.uidvalidity) return { ...none, uidvalidityChanged: true };
 		if (Number(state.highest_modseq) === this.highestModseq && Number(state.uid_next) === this.uidNext) return none;
 		const before = { uids: this.uids, modseqs: this.modseqs };
 		const announced = this.highestModseq;
@@ -139,14 +141,15 @@ export type MessageFlagsRow = {
 export async function loadMessageRows(env: CloudflareEnv, mailboxId: string, userId: string, ids: string[], folderKey?: string): Promise<Map<string, MessageFlagsRow>> {
 	const result = new Map<string, MessageFlagsRow>();
 	const db = getDb(env);
+	const separate = folderKey !== undefined && (await hasPromotionsFolder(env, mailboxId));
 	for (let at = 0; at < ids.length; at += ID_CHUNK) {
 		const rows = await db
-			.select({ id: messages.id, folderId: messages.folderId, read: messages.read, starred: messages.starred, status: messages.status, createdAt: messages.createdAt, answered: imapMessageFlags.answered, forwarded: imapMessageFlags.forwarded, deleted: imapMessageFlags.deleted, keywords: imapMessageFlags.keywords })
+			.select({ id: messages.id, folderId: messages.folderId, category: messages.category, read: messages.read, starred: messages.starred, status: messages.status, createdAt: messages.createdAt, answered: imapMessageFlags.answered, forwarded: imapMessageFlags.forwarded, deleted: imapMessageFlags.deleted, keywords: imapMessageFlags.keywords })
 			.from(messages)
 			.leftJoin(imapMessageFlags, eq(imapMessageFlags.messageId, messages.id))
 			.where(and(eq(messages.mailboxId, mailboxId), draftsVisibleTo(userId), inArray(messages.id, ids.slice(at, at + ID_CHUNK))));
-		for (const { folderId, ...row } of rows) {
-			if (folderKey === undefined || folderKeyOf({ mailboxId, folderId, status: row.status }) === folderKey) result.set(row.id, row);
+		for (const { folderId, category, ...row } of rows) {
+			if (folderKey === undefined || folderKeyOf({ mailboxId, folderId, status: row.status, category }, separate) === folderKey) result.set(row.id, row);
 		}
 	}
 	return result;

@@ -20,6 +20,14 @@ Nome sem pasta, ou programa que não informa o nome, recebe o certificado de `SM
 obrigatório. A pasta é relida a cada 10 minutos: cliente novo e renovação entram sem reiniciar, e um par com problema
 não afeta os outros. O login continua escolhendo o cliente pelo domínio do endereço, não pelo nome do servidor.
 
+## Pasta Promotions
+
+Caixa no modo "tirar promoções da entrada" (`separate`) ganha a pasta `Promotions`; nos outros modos nada muda. Mover entre ela
+e a INBOX vale como a correção feita na tela. Trocar o modo refaz só essas mensagens: as demais mantêm UID e UIDVALIDITY.
+
+**Antes de voltar para uma versão sem esta pasta**, tire as caixas do modo `separate` e deixe cada uma sincronizar por IMAP; senão
+as promoções ficam fora da INBOX no IMAP (na tela continuam) até a caixa ser refeita.
+
 ## Reenvio automático
 Rotina a cada minuto (`src/lib/outbound-retry.ts`). Vale para o e-mail que quem enviou já dá como aceito: agendado, em
 espera do desfazer, ou recebido por SMTP com 250.
