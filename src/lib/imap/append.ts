@@ -15,6 +15,7 @@ import { importDraftFromBytes } from "../../jmap/emails";
 import { encodeMailboxRef } from "../../jmap/ids";
 import { imapContext, type ImapIdentity } from "./auth";
 import { no } from "./errors";
+import { PROMOTIONS_KEY } from "./folders";
 import { MAX_KEYWORDS, type ParsedFlags } from "./flags";
 import { Gate } from "./gate";
 import { findSubmission } from "./sent-dedupe";
@@ -54,7 +55,7 @@ export function cleanParsed(parsed: ParsedEmail): ParsedEmail {
 	};
 }
 
-const SECTIONS: Record<string, "inbox" | "sent" | "drafts" | "archived" | "spam" | "trash"> = { inbox: "inbox", sent: "sent", drafts: "drafts", archive: "archived", junk: "spam", trash: "trash" };
+const SECTIONS: Record<string, "inbox" | "sent" | "drafts" | "archived" | "spam" | "trash"> = { inbox: "inbox", [PROMOTIONS_KEY]: "inbox", sent: "sent", drafts: "drafts", archive: "archived", junk: "spam", trash: "trash" };
 
 function destinationOf(dest: Destination): ImportDestination {
 	return dest.key.startsWith("f:") ? { type: "folder", folderId: dest.key.slice(2) } : { type: "system", section: SECTIONS[dest.key] };
@@ -164,6 +165,7 @@ async function storeMessage(env: CloudflareEnv, identity: ImapIdentity, dest: De
 		htmlBody: parsed.html,
 		rawR2Key,
 		status: placement.status,
+		...(dest.key === PROMOTIONS_KEY ? { category: "promotions" as const } : {}),
 		// What a client appends to Sent is what it sent, so it is read unless it says otherwise.
 		read: input.flags.seen || placement.direction === "outbound",
 		starred: input.flags.flagged,

@@ -14,7 +14,8 @@ import { createAuditLogs } from "@/lib/mailboxes/audit";
 import { applySpamFeedback } from "@/lib/spam/feedback";
 import type { ImapIdentity } from "./auth";
 import { no } from "./errors";
-import { folderKeyOf, folderRefOfKey, type FolderKey } from "./folders";
+import { PROMOTIONS_KEY, folderKeyOf, folderRefOfKey, type FolderKey } from "./folders";
+import { hasPromotionsFolder, wantsPromotionsFolder } from "./promotions";
 import { ensureFolderState, syncMailbox } from "./sync";
 
 /**
@@ -45,28 +46,40 @@ const chunksOf = <T>(items: T[], size: number) => Array.from({ length: Math.ceil
 export async function loadFolderRows(env: CloudflareEnv, mailboxId: string, key: string, ids: string[], userId: string): Promise<Array<{ row: MessageRow; deleted: boolean }>> {
 	const db = getDb(env);
 	const result: Array<{ row: MessageRow; deleted: boolean }> = [];
+	const separate = await hasPromotionsFolder(env, mailboxId);
 	for (const chunk of chunksOf(ids, 90 - DRAFT_FILTER_PARAMS)) {
 		const found = await db
 			.select({ row: messages, deleted: imapMessageFlags.deleted })
 			.from(messages)
 			.leftJoin(imapMessageFlags, eq(imapMessageFlags.messageId, messages.id))
 			.where(and(eq(messages.mailboxId, mailboxId), draftsVisibleTo(userId), inArray(messages.id, chunk)));
-		for (const entry of found) if (folderKeyOf(entry.row) === key) result.push({ row: entry.row, deleted: !!entry.deleted });
+		for (const entry of found) if (folderKeyOf(entry.row, separate) === key) result.push({ row: entry.row, deleted: !!entry.deleted });
 	}
 	return result;
 }
 
 /** Where `row` ends up in `dest` by the JMAP rule, or the reason it may not go there. */
 export function placeIn(row: MessageRow, dest: Destination): { status: string; folderId: string | null } | { error: string } {
+	// The web app's rule: only received mail can be a promotion.
+	if (dest.key === PROMOTIONS_KEY && row.direction !== "inbound") return { error: "Only received mail can be moved to Promotions" };
 	const ref = folderRefOfKey(dest.mailboxId, dest.key)!;
 	const result = targetFromMailboxIds({ ...row, mailboxId: dest.mailboxId }, { mailboxIds: { [encodeMailboxRef(ref)]: true } }, new Set([dest.mailboxId]));
 	if (!result || "error" in result) return { error: result && "error" in result ? String(result.error.description ?? "The message cannot go there") : "The message cannot go there" };
 	return { status: result.status ?? row.status, folderId: result.folderId ?? null };
 }
 
-/** The row is still in the status and folder it was read in. */
+/**
+ * The category a message gets in `dest`: Promotions makes it a promotion, and a promotion put into the Inbox of a mailbox that keeps
+ * them apart becomes `primary`, the web app's "Move to Inbox" that automatic sorting never undoes. Anywhere else it stays what it was.
+ */
+const categoryIn = (row: MessageRow, dest: Destination, separate: boolean): MessageRow["category"] =>
+	dest.key === PROMOTIONS_KEY ? "promotions" : dest.key === "inbox" && separate && row.category === "promotions" ? "primary" : row.category;
+
+const sameCategory = (category: MessageRow["category"]) => (category == null ? isNull(messages.category) : eq(messages.category, category));
+
+/** The row is still in the status, folder and category it was read in. */
 const unchanged = (row: MessageRow) =>
-	and(eq(messages.id, row.id), eq(messages.mailboxId, row.mailboxId!), eq(messages.status, row.status), row.folderId === null ? isNull(messages.folderId) : eq(messages.folderId, row.folderId));
+	and(sameCategory(row.category), eq(messages.id, row.id), eq(messages.mailboxId, row.mailboxId!), eq(messages.status, row.status), row.folderId === null ? isNull(messages.folderId) : eq(messages.folderId, row.folderId));
 
 /**
  * Removes messages for good, each only if it is still in the status and folder it was read in (so a message another client
@@ -110,14 +123,16 @@ async function trashUnchanged(env: CloudflareEnv, identity: ImapIdentity, rows: 
 export async function moveMessages(env: CloudflareEnv, identity: ImapIdentity, rows: MessageRow[], dest: Destination, fromKey: FolderKey): Promise<void> {
 	if (!rows.length) return;
 	const db = getDb(env);
-	const groups = new Map<string, { from: MessageRow; to: { status: string; folderId: string | null }; ids: string[] }>();
+	const separate = await wantsPromotionsFolder(env, dest.mailboxId);
+	const groups = new Map<string, { from: MessageRow; to: { status: string; folderId: string | null; category: MessageRow["category"] }; ids: string[] }>();
 	const becomesPrivate = new Set<string>();
 	for (const row of rows) {
 		const placed = placeIn(row, dest);
 		if ("error" in placed) throw no(placed.error, "CANNOT");
 		if (!row.privateDraft && privateDraftForStatus(placed.status).privateDraft) becomesPrivate.add(row.id);
-		const id = JSON.stringify([row.status, row.folderId, placed.status, placed.folderId]);
-		const group = groups.get(id) ?? { from: row, to: placed, ids: [] };
+		const category = categoryIn(row, dest, separate);
+		const id = JSON.stringify([row.status, row.folderId, row.category, placed.status, placed.folderId, category]);
+		const group = groups.get(id) ?? { from: row, to: { ...placed, category }, ids: [] };
 		group.ids.push(row.id);
 		groups.set(id, group);
 	}
@@ -125,8 +140,8 @@ export async function moveMessages(env: CloudflareEnv, identity: ImapIdentity, r
 		chunksOf(ids, ID_CHUNK).map((chunk) =>
 			db
 				.update(messages)
-				.set({ status: to.status, folderId: to.folderId, ...privateDraftForStatus(to.status), ...(to.status === "draft" ? { userId: identity.userId } : {}), ...(dest.key === "inbox" ? { snoozedUntil: null } : {}) })
-				.where(and(eq(messages.mailboxId, dest.mailboxId), inArray(messages.id, chunk), eq(messages.status, from.status), from.folderId === null ? isNull(messages.folderId) : eq(messages.folderId, from.folderId))),
+				.set({ status: to.status, folderId: to.folderId, ...privateDraftForStatus(to.status), ...(to.status === "draft" ? { userId: identity.userId } : {}), ...(to.category !== from.category ? { category: to.category } : {}), ...(dest.key === "inbox" || dest.key === PROMOTIONS_KEY ? { snoozedUntil: null } : {}) })
+				.where(and(eq(messages.mailboxId, dest.mailboxId), inArray(messages.id, chunk), eq(messages.status, from.status), sameCategory(from.category), from.folderId === null ? isNull(messages.folderId) : eq(messages.folderId, from.folderId))),
 		),
 	);
 	const flagResets = chunksOf(rows.map((row) => row.id), ID_CHUNK).map((chunk) => db.update(imapMessageFlags).set({ deleted: false }).where(inArray(imapMessageFlags.messageId, chunk)));
@@ -144,9 +159,9 @@ export async function moveMessages(env: CloudflareEnv, identity: ImapIdentity, r
 	await syncMailbox(env, dest.mailboxId);
 }
 
-/** Moving inbound mail into Junk is "Mark as spam" and out of Junk into INBOX is "Not spam": the filter learns from either (needs full access, as in the web UI). */
+/** Moving inbound mail into Junk is "Mark as spam" and out of Junk into INBOX or Promotions is "Not spam": the filter learns from either (needs full access, as in the web UI). */
 async function learnFromMove(env: CloudflareEnv, identity: ImapIdentity, rows: MessageRow[], to: FolderKey, from: FolderKey): Promise<void> {
-	const classification = to === "junk" ? "spam" : from === "junk" && to === "inbox" ? "ham" : null;
+	const classification = to === "junk" ? "spam" : from === "junk" && (to === "inbox" || to === PROMOTIONS_KEY) ? "ham" : null;
 	if (!classification) return;
 	for (const row of rows) {
 		if (row.direction !== "inbound") continue;
@@ -172,6 +187,7 @@ export async function copyMessages(env: CloudflareEnv, identity: ImapIdentity, r
 		return placed;
 	});
 	const db = getDb(env);
+	const separate = await wantsPromotionsFolder(env, dest.mailboxId);
 	const made = new Map<string, string>();
 	const rawKeys = new Map<string, string | null>();
 	try {
@@ -197,6 +213,7 @@ export async function copyMessages(env: CloudflareEnv, identity: ImapIdentity, r
 				userId: placements[index].status === "draft" || row.privateDraft ? identity.userId : sameMailbox ? row.userId : dest.key === "sent" ? identity.userId : dest.ownerUserId,
 				folderId: placements[index].folderId,
 				status: placements[index].status,
+				category: categoryIn(row, dest, separate),
 				...privateDraftForStatus(placements[index].status),
 				snoozedUntil: null,
 				rawR2Key: rawKeys.get(id) ?? null,

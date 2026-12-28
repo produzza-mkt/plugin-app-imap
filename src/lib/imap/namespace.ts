@@ -3,6 +3,7 @@ import { listFoldersByMailbox, listJmapMailboxes } from "../../jmap/access";
 import type { AccessibleMailbox } from "../../jmap/types";
 import { imapContext, type ImapIdentity } from "./auth";
 import { listFolders, type FolderKey } from "./folders";
+import { separateMailboxes } from "./promotions";
 
 /**
  * Everything a login can see, as IMAP folder names (spec section 7). The login
@@ -57,8 +58,9 @@ export async function loadNamespace(env: CloudflareEnv, identity: ImapIdentity):
 	const personal = mailboxes.find((mailbox) => mailbox.id === identity.loginMailboxId);
 	if (!personal) return null;
 	const userFolders = await listFoldersByMailbox(ctx, mailboxes.map((mailbox) => mailbox.id));
+	const separate = await separateMailboxes(env, mailboxes.map((mailbox) => mailbox.id));
 	const folders: NamespaceFolder[] = [];
-	for (const entry of listFolders((userFolders.get(personal.id) ?? []).map((folder) => ({ ...folder, name: clearOfSharedName(folder.name) })))) {
+	for (const entry of listFolders((userFolders.get(personal.id) ?? []).map((folder) => ({ ...folder, name: clearOfSharedName(folder.name) })), separate.has(personal.id))) {
 		folders.push({ name: entry.name, mailboxId: entry.key ? personal.id : null, key: entry.key, attributes: entry.attributes, permission: entry.key ? personal.permission : null });
 	}
 	const others = mailboxes.filter((mailbox) => mailbox.id !== personal.id).sort((a, b) => (mailboxAddress(a) < mailboxAddress(b) ? -1 : mailboxAddress(a) > mailboxAddress(b) ? 1 : 0));
@@ -66,7 +68,7 @@ export async function loadNamespace(env: CloudflareEnv, identity: ImapIdentity):
 	for (const mailbox of others) {
 		const prefix = `${SHARED_PREFIX}/${mailboxAddress(mailbox)}`;
 		folders.push({ name: prefix, mailboxId: null, key: null, attributes: ["\\Noselect", "\\HasChildren"], permission: null });
-		for (const entry of listFolders(userFolders.get(mailbox.id) ?? [])) {
+		for (const entry of listFolders(userFolders.get(mailbox.id) ?? [], separate.has(mailbox.id))) {
 			folders.push({ name: `${prefix}/${entry.name}`, mailboxId: entry.key ? mailbox.id : null, key: entry.key, attributes: entry.attributes, permission: entry.key ? mailbox.permission : null });
 		}
 	}

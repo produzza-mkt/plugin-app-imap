@@ -7,6 +7,7 @@ import type { ImapIdentity } from "./auth";
 import { no } from "./errors";
 import { jmapCall } from "./flags";
 import { keyOfSystemFolderName } from "./folders";
+import { wantsPromotionsFolder } from "./promotions";
 import { SHARED_PREFIX, mailboxAddress, type Namespace } from "./namespace";
 
 /**
@@ -69,7 +70,7 @@ export async function createFolder(env: CloudflareEnv, identity: ImapIdentity, n
 	const { mailbox, local } = targetOf(namespace, requested);
 	const { name, hierarchyOnly } = checkFolderName(local);
 	requireManage(mailbox);
-	if (keyOfSystemFolderName(name)) throw no("Mailbox already exists", "ALREADYEXISTS");
+	if (keyOfSystemFolderName(name, await wantsPromotionsFolder(env, mailbox.id))) throw no("Mailbox already exists", "ALREADYEXISTS");
 	const existing = await storedFolders(env, mailbox.id);
 	if (existing.some((folder) => canonicalName(folder.name) === name)) throw no("Mailbox already exists", "ALREADYEXISTS");
 	if (hierarchyOnly) return false;
@@ -113,7 +114,8 @@ export async function renameFolders(env: CloudflareEnv, mailbox: AccessibleMailb
 		return { id: folder.id, name: checkFolderName(next).name, old };
 	});
 	const staying = new Set(stored.filter((folder) => !plan.some((entry) => entry.id === folder.id)).map((folder) => canonicalName(folder.name)));
-	for (const entry of plan) if (keyOfSystemFolderName(entry.name) || staying.has(entry.name)) throw no("Mailbox already exists", "ALREADYEXISTS");
+	const separate = await wantsPromotionsFolder(env, mailbox.id);
+	for (const entry of plan) if (keyOfSystemFolderName(entry.name, separate) || staying.has(entry.name)) throw no("Mailbox already exists", "ALREADYEXISTS");
 	if (new Set(plan.map((entry) => entry.name)).size !== plan.length) throw no("Mailbox already exists", "ALREADYEXISTS");
 	const db = getDb(env);
 	// A new name that is another folder's old name (`A/B` to `A` turns `A/B/B` into `A/B`) must be free by then: when the names get longer

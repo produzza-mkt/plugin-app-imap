@@ -1,4 +1,5 @@
-import type { SQL } from "drizzle-orm";
+import { and, eq, isNull, ne, or, type SQL } from "drizzle-orm";
+import { messages } from "@/db/schema";
 import { mailboxIdsFor } from "../../jmap/email-objects";
 import { mailboxRefCondition } from "../../jmap/email-query";
 import { SYSTEM_ROLES, decodeMailboxRef } from "../../jmap/ids";
@@ -10,30 +11,40 @@ import type { MailboxRef, SystemRole } from "../../jmap/types";
  * The folder membership rules are not repeated here: `folderKeyOf` decodes the
  * single JMAP mailbox id of a row and `folderKeyCondition` reuses the JMAP query
  * predicate, so IMAP and JMAP cannot disagree about where a message lives.
+ *
+ * One exception, for IMAP alone: in a mailbox that keeps promotions out of Inbox
+ * (`separate`), the promotions of the JMAP Inbox are the folder `promotions`. It is
+ * not a JMAP role: JMAP clients get the `$promotion` keyword instead.
  */
-export type FolderKey = SystemRole | `f:${string}`;
+export const PROMOTIONS_KEY = "promotions";
+export type FolderKey = SystemRole | typeof PROMOTIONS_KEY | `f:${string}`;
 
-type FolderRow = Parameters<typeof mailboxIdsFor>[0];
+type FolderRow = Parameters<typeof mailboxIdsFor>[0] & { category: string | null };
 
 /** The one folder a message is in, or null when it is in none (no mailbox, or a status JMAP does not list). */
-export function folderKeyOf(row: FolderRow): FolderKey | null {
+export function folderKeyOf(row: FolderRow, separate: boolean): FolderKey | null {
 	const [id] = Object.keys(mailboxIdsFor(row));
 	const ref = id ? decodeMailboxRef(id) : null;
-	if (ref?.kind === "role") return ref.role;
+	if (ref?.kind === "role") return separate && ref.role === "inbox" && row.category === "promotions" ? PROMOTIONS_KEY : ref.role;
 	if (ref?.kind === "folder") return `f:${ref.folderId}`;
 	return null;
 }
 
+/** The JMAP mailbox a folder's messages are in; Promotions is a part of Inbox. */
 export function folderRefOfKey(mailboxId: string, key: string): MailboxRef | null {
+	if (key === PROMOTIONS_KEY) return { kind: "role", mailboxId, role: "inbox" };
 	if ((SYSTEM_ROLES as string[]).includes(key)) return { kind: "role", mailboxId, role: key as SystemRole };
 	if (key.startsWith("f:") && key.length > 2) return { kind: "folder", mailboxId, folderId: key.slice(2) };
 	return null;
 }
 
 /** SQL predicate on `messages` for "is in this folder". */
-export function folderKeyCondition(mailboxId: string, key: string): SQL | null {
+export function folderKeyCondition(mailboxId: string, key: string, separate: boolean): SQL | null {
 	const ref = folderRefOfKey(mailboxId, key);
-	return ref ? mailboxRefCondition(ref) : null;
+	if (!ref) return null;
+	const condition = mailboxRefCondition(ref);
+	if (key === PROMOTIONS_KEY) return and(condition, eq(messages.category, "promotions"))!;
+	return key === "inbox" && separate ? and(condition, or(isNull(messages.category), ne(messages.category, "promotions")))! : condition;
 }
 
 // ---- Names ----
@@ -48,13 +59,16 @@ const SYSTEM_FOLDERS: Record<SystemRole, { name: string; specialUse: string | nu
 	trash: { name: "Trash", specialUse: "\\Trash" },
 };
 
+const PROMOTIONS_NAME = "Promotions";
+
 export function systemFolderName(role: SystemRole): string {
 	return SYSTEM_FOLDERS[role].name;
 }
 
-/** Only INBOX is case-insensitive (RFC 3501 5.1). */
-export function keyOfSystemFolderName(name: string): SystemRole | null {
+/** Only INBOX is case-insensitive (RFC 3501 5.1). "Promotions" is an ordinary name in a mailbox that does not separate them. */
+export function keyOfSystemFolderName(name: string, separate = false): SystemRole | typeof PROMOTIONS_KEY | null {
 	if (name.toUpperCase() === "INBOX") return "inbox";
+	if (separate && name === PROMOTIONS_NAME) return PROMOTIONS_KEY;
 	return SYSTEM_ROLES.find((role) => role !== "inbox" && SYSTEM_FOLDERS[role].name === name) ?? null;
 }
 
@@ -70,17 +84,20 @@ export type FolderListing = { name: string; key: FolderKey | null; attributes: s
  * remaining duplicate gets ` (<folder id>)`. Folders are named in id order, so a
  * folder keeps its name whatever order the caller passes them in.
  */
-export function listFolders(userFolders: Array<{ id: string; name: string }>): FolderListing[] {
+export function listFolders(userFolders: Array<{ id: string; name: string }>, separate = false): FolderListing[] {
 	const entries: Array<{ name: string; key: FolderKey | null; attributes: string[] }> = SYSTEM_ROLES.map((role) => ({
 		name: SYSTEM_FOLDERS[role].name,
 		key: role,
 		attributes: SYSTEM_FOLDERS[role].specialUse ? [SYSTEM_FOLDERS[role].specialUse] : [],
 	}));
+	// No special-use attribute exists for promotions (RFC 6154).
+	if (separate) entries.push({ name: PROMOTIONS_NAME, key: PROMOTIONS_KEY, attributes: [] });
+	const systemCount = entries.length;
 	const taken = new Set(entries.map((entry) => entry.name));
 	const listedName = new Map<string, string>();
 	for (const folder of [...userFolders].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
 		let name = folder.name;
-		if (keyOfSystemFolderName(name)) name = `${name} (folder)`;
+		if (keyOfSystemFolderName(name, separate)) name = `${name} (folder)`;
 		else if (name.slice(0, 6).toUpperCase() === "INBOX/") name = `INBOX${name.slice(5)}`;
 		while (taken.has(name)) name = `${name} (${folder.id})`;
 		taken.add(name);
@@ -88,7 +105,7 @@ export function listFolders(userFolders: Array<{ id: string; name: string }>): F
 	}
 	for (const folder of userFolders) entries.push({ name: listedName.get(folder.id)!, key: `f:${folder.id}`, attributes: [] });
 	const real = new Set(entries.map((entry) => entry.name));
-	for (const { name } of entries.slice(SYSTEM_ROLES.length)) {
+	for (const { name } of entries.slice(systemCount)) {
 		const segments = name.split("/");
 		for (let depth = 1; depth < segments.length; depth += 1) {
 			if (segments[depth - 1] === "") continue;
