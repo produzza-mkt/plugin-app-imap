@@ -255,3 +255,45 @@ test("submission: AUTH is routed by the login's domain; unknown domains and othe
 	assert.match(notice.text, /4\.3\.2/);
 	await client.closedPromise;
 });
+
+test("IMAP: the Promotions folder follows each tenant's own setting, even when the mailbox ids are the same", async (t) => {
+	setup(t);
+	const a = await tenantWorld(t, "a");
+	const b = await tenantWorld(t, "b");
+	for (const [world, mode] of [[a, "separate"], [b, "show"]]) {
+		world.addMessage({ id: "p", category: "promotions" });
+		world.addMessage({ id: "n" });
+		world.database.db.prepare("INSERT OR REPLACE INTO mailbox_promotion_settings (mailbox_id, mode, updated_at) VALUES ('m1', ?, 1)").run(mode);
+	}
+	const keyA = await a.addKey({ id: "ka" });
+	const keyB = await b.addKey({ id: "kb" });
+	const server = new m.ImapServer({ env: m.noTenantEnv(), hostname: "mail.test", tlsPort: null, starttlsPort: 0, host: "127.0.0.1", certificate: null, allowPlaintext: true, failureDelayMs: 0, pollMs: 50, tenantFor: resolverFor([a, b]) });
+	const ports = await server.start();
+	later(t, () => server.stop());
+	const errors = [];
+	t.mock.method(console, "error", (...args) => errors.push(args.map(String).join(" ")));
+	const open = async (user, key) => {
+		const client = await connectPlainClient(ports.starttlsPort);
+		later(t, () => client.end());
+		await client.greeting();
+		assert.equal((await client.login(user, key.fullKey)).status, "OK");
+		return client;
+	};
+	// Both sessions are open at once, and their first syncs run together.
+	const [clientA, clientB] = await Promise.all([open("me@example.test", keyA), open("me@b-example.test", keyB)]);
+	const [listA, listB] = await Promise.all([clientA.cmd('LIST "" "*"'), clientB.cmd('LIST "" "*"')]);
+	assert.match(listA.text, /Promotions/);
+	assert.doesNotMatch(listB.text, /Promotions/);
+	const [inboxA, inboxB] = await Promise.all([clientA.cmd("SELECT INBOX"), clientB.cmd("SELECT INBOX")]);
+	assert.match(inboxA.text, /\* 1 EXISTS/);
+	assert.match(inboxB.text, /\* 2 EXISTS/);
+	assert.match((await clientA.cmd("SELECT Promotions")).text, /\* 1 EXISTS/);
+	assert.equal((await clientB.cmd("SELECT Promotions")).status, "NO");
+
+	// Moving inside one tenant leaves the other, with the same message ids, untouched.
+	assert.equal((await clientA.cmd("UID MOVE 1:* INBOX")).status, "OK");
+	const category = (world) => world.database.db.prepare("SELECT category FROM messages WHERE id = 'p'").get().category;
+	assert.equal(category(a), "primary");
+	assert.equal(category(b), "promotions");
+	assert.deepEqual(errors, []);
+});
