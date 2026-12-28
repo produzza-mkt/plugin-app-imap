@@ -311,3 +311,44 @@ test("a session in INBOX sees promotions leave when the mode is turned on", asyn
 	assert.doesNotMatch(noop.text, /BYE/);
 	assert.match((await client.cmd("SELECT Promotions")).text, /\* 1 EXISTS/);
 });
+
+test("Promotions works as the first thing a client touches, before any folder was opened", async (t) => {
+	const seed = (world) => { world.addMessage({ id: "p", ...promo }); };
+	const status = await session(t, "separate", seed);
+	assert.match((await status.client.cmd("STATUS Promotions (MESSAGES)")).text, /MESSAGES 1\)/);
+	const literal = Buffer.from(RAW, "latin1");
+	for (const synced of [false, true]) {
+		const { w, client } = await session(t, null, seed);
+		if (synced) await syncMailbox(w.env, "m1");
+		setMode(w, "separate");
+		client.write(`ap APPEND Promotions {${literal.length}}\r\n`);
+		await client.expect("+ Ready\r\n", 4000);
+		client.write(`${RAW}\r\n`);
+		const appended = await client.finish("ap", 8000);
+		assert.match(appended.detail, /APPENDUID \d+ 2\]/, `synced before: ${synced} ${appended.text}`);
+	}
+});
+
+test("the Promotions folder of a shared mailbox nobody has synced can be opened, and filled with full access", async (t) => {
+	const seed = async (world) => {
+		setMode(world, "separate", "ms");
+		await world.addRaw("a", RAW);
+		world.addMessage({ id: "sp", mailbox_id: "ms", ...promo });
+	};
+	const reader = await session(t, null, seed);
+	const selected = await reader.client.cmd("SELECT Shared/team@other.test/Promotions");
+	assert.match(selected.text, /\* 1 EXISTS/);
+	assert.match(selected.detail, /READ-ONLY/);
+	const { w, client } = await session(t, null, async (world) => {
+		await seed(world);
+		world.sqlite.exec("UPDATE mailbox_access SET permission = 'full_access' WHERE id = 'ma1'");
+	});
+	await client.cmd("SELECT INBOX");
+	const copied = await client.cmd("COPY 1 Shared/team@other.test/Promotions");
+	const answered = copied.detail.match(/COPYUID (\d+) 1 (\d+)\]/);
+	assert.ok(answered, copied.text);
+	const held = uids(w, "promotions", "ms");
+	assert.equal(held.length, 2);
+	assert.equal(Number(answered[1]), validity(w, "promotions", "ms"));
+	assert.equal(held.find((row) => row[1] !== "sp")[0], Number(answered[2]), "the UID answered is the copy's");
+});
