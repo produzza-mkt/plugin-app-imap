@@ -177,7 +177,11 @@ async function storeMessage(env: CloudflareEnv, identity: ImapIdentity, dest: De
 	try {
 		await env.BUCKET.put(rawR2Key, arrayBufferOf(input.raw), { httpMetadata: { contentType: "message/rfc822" } });
 		// The whole message is already capped by APPENDLIMIT; imports skip the composer's attachment limits too.
-		await storeMessageAttachments(env, id, parsed.attachments, { validate: false });
+		await storeMessageAttachments(env, id, parsed.attachments, {
+			validate: false,
+			// The attachments are read out of the stored original (Mailflare fork). A draft is edited, so it keeps its own files.
+			original: placement.status === "draft" ? undefined : { key: rawR2Key, bytes: arrayBufferOf(input.raw) },
+		});
 	} catch (error) {
 		await deleteMessageWithObjects(env, db, id, rawR2Key).catch((cleanup) => console.error(`IMAP APPEND could not remove the partial message ${id}`, cleanup));
 		console.error("IMAP APPEND failed", error);
